@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
-const jws = require('jsonwebtoken');
+const jwt = require('jsonwebtoken');
+const { randomUUID } = require('node:crypto');
 
 const app = express();
 app.use(cors());
@@ -28,7 +29,8 @@ let securityPolicy = {
     alertThresholdDenials: 3,
 };
 
-const mfaVerifiedUntil = {}; // Store MFA verification timestamps for users
+const mfaVerifiedUntil = new Map(); // Store MFA verification timestamps per session
+const sessionLastActivity = new Map();
 
 const auditLogs = [
     {
@@ -42,35 +44,48 @@ const auditLogs = [
     },
 ];
 
-function logEvent({userEmail, role, action, status, details }){
-    const entry = {
-        id: auditLogs.length +1,
+function getIbmPillar(action) {
+  if (action.includes('LOGIN') || action.includes('MFA') || action.includes('POLICY')) {
+    return 'IBM Verify';
+  }
+  if (action.includes('RECORD') || action.includes('EXPORT')) {
+    return 'IBM Guardium';
+  }
+  return 'IBM QRadar SIEM';
+}
+
+// Helper to record security events
+function logEvent({ userEmail, role, action, status, details }) {
+  const entry = {
+    id: auditLogs.length + 1,
+    timestamp: new Date().toISOString(),
+    userEmail,
+    role,
+    action,
+    ibmPillar: getIbmPillar(action),
+    status, // 'ALLOWED' | 'DENIED' | 'ALERT'
+    details,
+  };
+  auditLogs.unshift(entry);
+
+  // Anomaly check: 3+ denials by the same user
+  if (status === 'DENIED') {
+    const userDenials = auditLogs.filter(
+      (l) => l.userEmail === userEmail && l.status === 'DENIED'
+    ).length;
+    if (userDenials >= securityPolicy.alertThresholdDenials) {
+      auditLogs.unshift({
+        id: auditLogs.length + 1,
         timestamp: new Date().toISOString(),
         userEmail,
         role,
-        action,
-        status,
-        details,
-    };
-
-    auditLogs.unshift(entry);
-
-    if(status === 'DENIED'){
-        const userDenials = auditLogs.filter(
-            (l) => l.userEmail === userEmail && l.status === 'DENIED'
-        ).length;
-        if(userDenials >= securityPolicy.alertThresholdDenials){
-            auditLogs.unshift({
-                id: auditLogs.length +1,
-                timestamp: new Date().toISOString(),
-                userEmail,
-                role,
-                action: 'BRUTE_FORCE_OR_PRIVELEGE_ABUSE_ALERT',
-                status: 'ALERT',
-                details: `Threshold reached: ${userDenials} denied attempts detected for ${userEmail}`,
-            });
-        }
+        action: 'BRUTE_FORCE_OR_PRIVILEGE_ABUSE_ALERT',
+        ibmPillar: 'IBM QRadar SIEM',
+        status: 'ALERT',
+        details: `Threshold reached: ${userDenials} denied attempts detected for ${userEmail}`,
+      });
     }
+  }
 }
 
 //Auth & Security middleware
@@ -80,9 +95,24 @@ function authenticate(req, res, next) {
         return res.status(401).json({ message: 'Missing token' });
     }
 
-    const token = authHeader.split(' ')[1];
+    const [scheme, token] = authHeader.split(' ');
+    if (scheme !== 'Bearer' || !token) {
+        return res.status(401).json({ message: 'Invalid authorization header' });
+    }
+
     try {
         req.user = jwt.verify(token, JWT_SECRET);
+        const { jti: sessionId } = req.user;
+        const lastActivity = sessionLastActivity.get(sessionId);
+        const timeoutMs = securityPolicy.sessionTimeoutMinutes * 60 * 1000;
+
+        if (!lastActivity || Date.now() - lastActivity > timeoutMs) {
+            sessionLastActivity.delete(sessionId);
+            mfaVerifiedUntil.delete(sessionId);
+            return res.status(401).json({ message: 'Session timed out. Please sign in again.' });
+        }
+
+        sessionLastActivity.set(sessionId, Date.now());
         next();
     } catch(err) {
         return res.status(401).json({message: 'Invalid or expired token'});
@@ -91,7 +121,7 @@ function authenticate(req, res, next) {
 
 function authorize(allowedRoles, actionName, requireMfa = false) {
     return (req, res, next) => {
-        const { email, role, id} = req.user;
+        const { email, role, jti: sessionId } = req.user;
 
         //check role permission (RBAC)
         if (!allowedRoles.includes(role)) {
@@ -109,7 +139,7 @@ function authorize(allowedRoles, actionName, requireMfa = false) {
 
         //check step-up MFA if required
         if(requireMfa){
-            const validUntil = mfaVerifiedUntil[id] || 0;
+            const validUntil = mfaVerifiedUntil.get(sessionId) || 0;
             if (Date.now() > validUntil) {
                 logEvent({
                     userEmail: email,
@@ -156,12 +186,11 @@ app.post('/api/auth/login', (req, res) => {
         return res.status(401).json({message: 'Invalid email or password'})
     }
 
-    //clear previous MFA elevation on fresh login
-    delete mfaVerifiedUntil[user.id];
-
+    const sessionId = randomUUID();
     const token = jwt.sign({
         id: user.id, name: user.name, email: user.email, role: user.role
-    }, JWT_SECRET, {expiresIn: '2h'});
+    }, JWT_SECRET, { expiresIn: '2h', jwtid: sessionId });
+    sessionLastActivity.set(sessionId, Date.now());
 
     logEvent({
         userEmail: user.email,
@@ -180,7 +209,7 @@ app.post('/api/auth/login', (req, res) => {
 // Step-Up MFA Verification
 app.post('/api/mfa/verify', authenticate, (req, res) => {
   const { otp } = req.body;
-  const { id, email, role } = req.user;
+  const { jti: sessionId, email, role } = req.user;
 
   if (otp !== DEMO_OTP) {
     logEvent({
@@ -194,7 +223,7 @@ app.post('/api/mfa/verify', authenticate, (req, res) => {
   }
 
   // Grant 5 minutes of elevated MFA session
-  mfaVerifiedUntil[id] = Date.now() + 5 * 60 * 1000;
+  mfaVerifiedUntil.set(sessionId, Date.now() + 5 * 60 * 1000);
 
   logEvent({
     userEmail: email,
